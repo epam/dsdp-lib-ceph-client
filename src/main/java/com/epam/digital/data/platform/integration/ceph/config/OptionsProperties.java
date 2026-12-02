@@ -21,4 +21,7 @@ import lombok.Data;
 @Data
 public class OptionsProperties {
   private boolean pathStyleAccess = true;
+
+  /** Whether uploads calculate a local SHA-256 fallback when storage omits a checksum. */
+  private boolean calculateChecksum = true;
 }

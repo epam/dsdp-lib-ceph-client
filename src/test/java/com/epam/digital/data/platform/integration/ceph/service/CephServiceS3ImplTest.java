@@ -1,3 +1,4 @@
+
 /*
  * Copyright 2021 EPAM Systems.
  *
@@ -19,9 +20,14 @@ package com.epam.digital.data.platform.integration.ceph.service;
 import com.epam.digital.data.platform.integration.ceph.exception.CephCommunicationException;
 import com.epam.digital.data.platform.integration.ceph.exception.MisconfigurationException;
 import com.epam.digital.data.platform.integration.ceph.service.impl.CephServiceS3Impl;
+import com.epam.digital.data.platform.integration.ceph.wrapper.Sha256DigestCalculatingInputStream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -29,22 +35,26 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
+import software.amazon.awssdk.services.s3.model.HeadBucketResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
-import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.io.IOException;
+import java.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
@@ -55,6 +65,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -69,7 +81,7 @@ class CephServiceS3ImplTest {
 
   @BeforeEach
   public void before() {
-    cephServiceS3 = new CephServiceS3Impl(s3Client);
+    cephServiceS3 = new CephServiceS3Impl(s3Client, true);
   }
 
   @Test
@@ -77,11 +89,25 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var contentKey = "key";
 
-    var emptyListResponse = ListBucketsResponse.builder().buckets(Collections.emptyList()).build();
-    when(s3Client.listBuckets()).thenReturn(emptyListResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class)))
+        .thenThrow(NoSuchBucketException.builder().statusCode(404).build());
 
-    assertThrows(MisconfigurationException.class,
+    var ex = assertThrows(MisconfigurationException.class,
         () -> cephServiceS3.getAsString(bucketName, contentKey));
+    assertThat(ex.getMessage()).isEqualTo(String.format("Bucket %s hasn't found", bucketName));
+  }
+
+  @Test
+  void readContentFromForbiddenBucket() {
+    var bucketName = "bucket";
+    var contentKey = "key";
+
+    when(s3Client.headBucket(any(HeadBucketRequest.class)))
+        .thenThrow(S3Exception.builder().statusCode(403).build());
+
+    var ex = assertThrows(MisconfigurationException.class,
+        () -> cephServiceS3.getAsString(bucketName, contentKey));
+    assertThat(ex.getMessage()).isEqualTo(String.format("Bucket %s is not accessible", bucketName));
   }
 
   @Test
@@ -89,7 +115,7 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var contentKey = "key";
 
-    when(s3Client.listBuckets()).thenThrow(new RuntimeException());
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenThrow(new RuntimeException());
 
     assertThrows(CephCommunicationException.class,
         () -> cephServiceS3.getAsString(bucketName, contentKey));
@@ -101,9 +127,7 @@ class CephServiceS3ImplTest {
     var contentKey = "key";
     var content = "test";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var headResponse = HeadObjectResponse.builder().build();
     when(s3Client.headObject(any(HeadObjectRequest.class))).thenReturn(headResponse);
@@ -132,9 +156,7 @@ class CephServiceS3ImplTest {
     var content = "test content".getBytes();
     var userMetadata = Map.of("name", "value");
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var headResponse = HeadObjectResponse.builder()
         .contentType("application/octet-stream")
@@ -166,9 +188,7 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var contentKey = "key";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     when(s3Client.headObject(any(HeadObjectRequest.class))).thenThrow(NoSuchKeyException.builder().build());
 
@@ -183,9 +203,7 @@ class CephServiceS3ImplTest {
     var contentKey = "key";
     var content = "key";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     cephServiceS3.put(bucketName, contentKey, content);
 
@@ -199,17 +217,15 @@ class CephServiceS3ImplTest {
   }
 
   @Test
-  void putObjectContent() throws IOException {
+  void putByteArrayContent() {
     var bucketName = "bucket";
     var contentKey = "key";
-    var content = new ByteArrayInputStream("content".getBytes());
+    var content = "content".getBytes(StandardCharsets.UTF_8);
     var contentType = "application/png";
-    var contentLength = 1000L;
+    var contentLength = (long) content.length;
     var userMetadata = Map.of("name", "value");
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var headResponse = HeadObjectResponse.builder()
         .contentType(contentType)
@@ -218,11 +234,17 @@ class CephServiceS3ImplTest {
         .build();
     when(s3Client.headObject(any(HeadObjectRequest.class))).thenReturn(headResponse);
 
+    when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class))).thenAnswer(invocation -> {
+      RequestBody body = invocation.getArgument(1);
+      body.contentStreamProvider().newStream().readAllBytes();
+      return null;
+    });
     var result = cephServiceS3.put(bucketName, contentKey, contentType, Map.of("name", "value"), content);
 
     assertThat(result.getContentType()).isEqualTo(contentType);
     assertThat(result.getContentLength()).isEqualTo(contentLength);
-    assertThat(result.getUserMetadata()).isEqualTo(userMetadata);
+    assertThat(result.getUserMetadata()).containsAllEntriesOf(userMetadata)
+        .containsEntry("checksum", "ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73");
   }
 
   @Test
@@ -234,9 +256,7 @@ class CephServiceS3ImplTest {
     var contentLength = 999L;
     var userMetadata = Map.of("name", "value");
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var headResponse = HeadObjectResponse.builder()
         .contentType(contentType)
@@ -261,9 +281,7 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var contentKey = "key";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     cephServiceS3.delete(bucketName, Set.of(contentKey));
 
@@ -281,9 +299,7 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var contentKey = "key";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
     doThrow(new RuntimeException()).when(s3Client).deleteObjects(any(DeleteObjectsRequest.class));
 
     assertThrows(CephCommunicationException.class,
@@ -295,9 +311,7 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var contentKey = "key";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
     when(s3Client.headObject(any(HeadObjectRequest.class))).thenThrow(NoSuchKeyException.builder().build());
 
     assertThat(cephServiceS3.getAsString(bucketName, contentKey)).isEmpty();
@@ -308,9 +322,7 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var contentKey = "key";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var headResponse = HeadObjectResponse.builder().build();
     when(s3Client.headObject(any(HeadObjectRequest.class))).thenReturn(headResponse);
@@ -324,9 +336,7 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var objectKey = "test/files/filename.png";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var s3Object = S3Object.builder().key(objectKey).build();
     var v2Response = ListObjectsV2Response.builder()
@@ -346,9 +356,8 @@ class CephServiceS3ImplTest {
     var contentKey = "key";
     var notExistKey = "notExist";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    lenient().when(s3Client.listBuckets()).thenReturn(listResponse);
+    lenient().when(s3Client.headBucket(any(HeadBucketRequest.class)))
+        .thenReturn(HeadBucketResponse.builder().build());
 
     when(s3Client.headObject(any(HeadObjectRequest.class))).thenAnswer(invocation -> {
       var request = invocation.getArgument(0, HeadObjectRequest.class);
@@ -371,9 +380,7 @@ class CephServiceS3ImplTest {
         "filename", "filename.png"
     );
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var headResponse = HeadObjectResponse.builder()
         .contentLength(111L)
@@ -402,9 +409,7 @@ class CephServiceS3ImplTest {
         "formKey", "document_upload_form"
     );
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var s3Object = S3Object.builder().key(contentKey).build();
     var v2Response = ListObjectsV2Response.builder()
@@ -431,9 +436,7 @@ class CephServiceS3ImplTest {
     var bucketName = "bucket";
     var objectKey = "process/1d7fb67b-0125-11ed-8911-0a580a803423/task/Activity_1";
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var s3Object = S3Object.builder().key(objectKey).build();
     var v2Response = ListObjectsV2Response.builder()
@@ -457,9 +460,7 @@ class CephServiceS3ImplTest {
         "filename", "filename.png"
     );
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     var headResponse = HeadObjectResponse.builder()
         .contentLength(100L)
@@ -479,6 +480,57 @@ class CephServiceS3ImplTest {
   }
 
   @Test
+  void getAsString_ioExceptionWhileReadingStream_throwsCephCommunicationException() {
+    var bucketName = "bucket";
+    var contentKey = "key";
+
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
+
+    when(s3Client.headObject(any(HeadObjectRequest.class))).thenReturn(HeadObjectResponse.builder().build());
+
+    var getResponse = GetObjectResponse.builder().build();
+    var throwingStream = new InputStream() {
+      @Override
+      public int read() throws IOException {
+        throw new IOException("stream error");
+      }
+    };
+    when(s3Client.getObject(any(GetObjectRequest.class)))
+        .thenReturn(new ResponseInputStream<>(getResponse, throwingStream));
+
+    assertThrows(CephCommunicationException.class,
+        () -> cephServiceS3.getAsString(bucketName, contentKey));
+  }
+
+
+  @Test
+  void putObjectContentWithNativeChecksum_checksumMergedToUserMetadata() {
+    var bucketName = "bucket";
+    var contentKey = "key";
+    var contentType = "application/octet-stream";
+    var contentLength = 7L;
+
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
+
+    var sha256Base64 = Base64.getEncoder().encodeToString(new byte[32]);
+    var headResponse = HeadObjectResponse.builder()
+        .contentType(contentType)
+        .metadata(Map.of("filename", "test.bin"))
+        .contentLength(contentLength)
+        .checksumSHA256(sha256Base64)
+        .build();
+    when(s3Client.headObject(any(HeadObjectRequest.class))).thenReturn(headResponse);
+
+    var result = cephServiceS3.put(bucketName, contentKey, contentType, contentLength,
+        Map.of("filename", "test.bin"), new ByteArrayInputStream("content".getBytes()));
+
+    assertThat(result.getUserMetadata()).containsKey("checksum");
+    assertThat(result.getUserMetadata().get("checksum"))
+        .isEqualTo("0000000000000000000000000000000000000000000000000000000000000000");
+    assertThat(result.getUserMetadata().get("filename")).isEqualTo("test.bin");
+  }
+
+  @Test
   void shouldSearchFileMetadataWhenOneOfKeysDoesNotExist() {
     var key1 = "key1";
     var key2 = "key2";
@@ -489,9 +541,7 @@ class CephServiceS3ImplTest {
         "filename", "filename.png"
     );
 
-    var bucket = Bucket.builder().name(bucketName).build();
-    var listResponse = ListBucketsResponse.builder().buckets(Collections.singletonList(bucket)).build();
-    when(s3Client.listBuckets()).thenReturn(listResponse);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
 
     when(s3Client.headObject(any(HeadObjectRequest.class))).thenAnswer(invocation -> {
       var request = invocation.getArgument(0, HeadObjectRequest.class);
@@ -514,5 +564,131 @@ class CephServiceS3ImplTest {
     assertThat(objectMetadata.getUserMetadata().get("id")).contains(key1);
     assertThat(objectMetadata.getUserMetadata().get("checksum")).contains("sha256hex");
     assertThat(objectMetadata.getUserMetadata().get("filename")).contains("filename.png");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"stream,false,false", "bytes,false,false",
+      "stream,true,false", "bytes,true,false",
+      "stream,false,true", "bytes,false,true"})
+  void putCalculatesFallbackWithoutPersistingIt(String overload, boolean empty, boolean blankChecksum) throws Exception {
+    byte[] bytes = empty ? new byte[0] : "streamed content".getBytes(StandardCharsets.UTF_8);
+    var metadata = blankChecksum ? Map.of("filename", "file.bin", "checksum", " ")
+        : Map.of("filename", "file.bin");
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
+    when(s3Client.headObject(any(HeadObjectRequest.class))).thenReturn(HeadObjectResponse.builder()
+        .metadata(metadata).contentLength((long) bytes.length).build());
+    when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class))).thenAnswer(invocation -> {
+      PutObjectRequest request = invocation.getArgument(0);
+      RequestBody body = invocation.getArgument(1);
+      assertThat(request.metadata()).isEqualTo(metadata);
+      assertThat(request.contentLength()).isEqualTo(bytes.length);
+      assertThat(request.checksumAlgorithmAsString()).isEqualTo("SHA256");
+      var firstAttempt = body.contentStreamProvider().newStream();
+      firstAttempt.readNBytes(Math.min(3, bytes.length));
+      var retry = body.contentStreamProvider().newStream();
+      assertThat(retry.readAllBytes()).isEqualTo(bytes);
+      return null;
+    });
+    var input = new ByteArrayInputStream(bytes) {
+      @Override
+      public byte[] readAllBytes() {
+        if (overload.equals("stream")) {
+          throw new AssertionError("Length-aware uploads must remain streaming");
+        }
+        return super.readAllBytes();
+      }
+    };
+    var result = switch (overload) {
+      case "stream" -> cephServiceS3.put("bucket", "key", "application/octet-stream", bytes.length, metadata, input);
+      case "bytes" -> cephServiceS3.put("bucket", "key", "application/octet-stream", metadata, bytes);
+      default -> throw new IllegalArgumentException("Unknown overload: " + overload);
+    };
+    assertThat(result.getUserMetadata()).containsEntry("filename", "file.bin")
+        .containsEntry("checksum", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
+    assertThat(metadata.get("checksum")).isEqualTo(blankChecksum ? " " : null);
+    verify(s3Client, never()).copyObject(any(CopyObjectRequest.class));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+  void putPrefersReturnedChecksums(boolean withLength, boolean nativeChecksum) throws Exception {
+    var bytes = "content".getBytes(StandardCharsets.UTF_8);
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
+    when(s3Client.headObject(any(HeadObjectRequest.class))).thenReturn(HeadObjectResponse.builder()
+        .metadata(Map.of("checksum", "stored-checksum")).contentLength((long) bytes.length)
+        .checksumSHA256(nativeChecksum ? Base64.getEncoder().encodeToString(new byte[32]) : null).build());
+    when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class))).thenAnswer(invocation -> {
+      RequestBody body = invocation.getArgument(1);
+      assertThat(body.contentStreamProvider().newStream().readAllBytes()).isEqualTo(bytes);
+      return null;
+    });
+    var result = withLength
+        ? cephServiceS3.put("bucket", "key", "text/plain", bytes.length, Map.of(), new ByteArrayInputStream(bytes))
+        : cephServiceS3.put("bucket", "key", "text/plain", Map.of(), bytes);
+    assertThat(result.getUserMetadata().get("checksum"))
+        .isEqualTo(nativeChecksum ? "0".repeat(64) : "stored-checksum");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true", "false"})
+  void putPropagatesFailureWithoutReadingMetadata(boolean withLength) {
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
+    when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class)))
+        .thenThrow(new IllegalStateException("upload failed"));
+    var input = new ByteArrayInputStream(new byte[] {1});
+    assertThrows(CephCommunicationException.class, () -> {
+      if (withLength) {
+        cephServiceS3.put("bucket", "key", "text/plain", 1, Map.of(), input);
+      } else {
+        cephServiceS3.put("bucket", "key", "text/plain", Map.of(), new byte[] {1});
+      }
+    });
+    verify(s3Client, never()).headObject(any(HeadObjectRequest.class));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"stream,missing", "bytes,missing",
+      "stream,native", "bytes,native",
+      "stream,stored", "bytes,stored"})
+  void disabledCalculationBypassesWrapperAndPreservesStorageChecksum(String overload, String checksumSource)
+      throws Exception {
+    var client = new CephServiceS3Impl(s3Client, false);
+    var bytes = "content".getBytes(StandardCharsets.UTF_8);
+    var metadata = Map.of("filename", "file.bin");
+    when(s3Client.headBucket(any(HeadBucketRequest.class))).thenReturn(HeadBucketResponse.builder().build());
+    var head = HeadObjectResponse.builder().contentLength((long) bytes.length).metadata(metadata);
+    if (checksumSource.equals("native")) {
+      head.checksumSHA256(Base64.getEncoder().encodeToString(new byte[32]));
+    } else if (checksumSource.equals("stored")) {
+      head.metadata(Map.of("filename", "file.bin", "checksum", "stored-checksum"));
+    }
+    when(s3Client.headObject(any(HeadObjectRequest.class))).thenAnswer(invocation -> {
+      HeadObjectRequest request = invocation.getArgument(0);
+      assertThat(request.checksumModeAsString()).isEqualTo("ENABLED");
+      return head.build();
+    });
+    when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class))).thenAnswer(invocation -> {
+      PutObjectRequest request = invocation.getArgument(0);
+      RequestBody body = invocation.getArgument(1);
+      assertThat(request.checksumAlgorithmAsString()).isEqualTo("SHA256");
+      assertThat(body.contentStreamProvider().newStream().readAllBytes()).isEqualTo(bytes);
+      return null;
+    });
+    try (var wrappers = mockConstruction(Sha256DigestCalculatingInputStream.class)) {
+      var result = switch (overload) {
+        case "stream" -> client.put("bucket", "key", "text/plain", bytes.length,
+            metadata, new ByteArrayInputStream(bytes));
+        case "bytes" -> client.put("bucket", "key", "text/plain", metadata, bytes);
+        default -> throw new IllegalArgumentException("Unknown overload: " + overload);
+      };
+      assertThat(wrappers.constructed()).isEmpty();
+      assertThat(result.getUserMetadata()).containsEntry("filename", "file.bin");
+      var expected = switch (checksumSource) {
+        case "native" -> "0".repeat(64);
+        case "stored" -> "stored-checksum";
+        default -> null;
+      };
+      assertThat(result.getUserMetadata().get("checksum")).isEqualTo(expected);
+    }
   }
 }

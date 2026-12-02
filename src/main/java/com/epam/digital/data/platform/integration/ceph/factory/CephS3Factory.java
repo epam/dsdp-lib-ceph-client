@@ -20,10 +20,17 @@ import com.epam.digital.data.platform.integration.ceph.config.S3ConfigProperties
 import com.epam.digital.data.platform.integration.ceph.model.Protocol;
 import com.epam.digital.data.platform.integration.ceph.service.CephService;
 import com.epam.digital.data.platform.integration.ceph.service.impl.CephServiceS3Impl;
+
 import java.net.URI;
+
 import lombok.extern.slf4j.Slf4j;
 import org.apache.http.conn.ssl.NoopHostnameVerifier;
 import org.apache.http.conn.ssl.SSLConnectionSocketFactory;
+
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import java.io.IOException;
+import org.springframework.boot.ssl.NoSuchSslBundleException;
 import org.springframework.boot.ssl.SslBundles;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -47,7 +54,8 @@ public class CephS3Factory {
 
   public CephService createCephService(
       String cephEndpoint, String cephAccessKey, String cephSecretKey) {
-    return new CephServiceS3Impl(s3Client(cephEndpoint, cephAccessKey, cephSecretKey));
+    return new CephServiceS3Impl(s3Client(cephEndpoint, cephAccessKey, cephSecretKey),
+        s3ConfigProperties.getOptions().isCalculateChecksum());
   }
 
   private S3Client s3Client(
@@ -84,19 +92,28 @@ public class CephS3Factory {
   }
 
   private void configureSslSocketFactory(ApacheHttpClient.Builder builder) {
-    var sslBundle = sslBundles.getBundle(AWS_CEPH_BUNDLE);
-    if (sslBundle == null) {
-      log.info("SSL bundle '{}' not found. Proceeding without SSL socket factory", AWS_CEPH_BUNDLE);
-      return;
+    try {
+      var sslBundle = sslBundles.getBundle(AWS_CEPH_BUNDLE);
+      var sslContext = sslBundle.createSslContext();
+      // Mirror SdkTlsSocketFactory: disable JSSE endpoint identification so that the
+      // NoopHostnameVerifier above (not Java's built-in TLS check) is the sole gatekeeper.
+      // Without this, Java 17/21 performs its own hostname check inside startHandshake()
+      // and resets the connection when the Ceph cert CN/SAN doesn't match the endpoint.
+      var socketFactory = new SSLConnectionSocketFactory(sslContext, NoopHostnameVerifier.INSTANCE) {
+        @Override
+        protected void prepareSocket(SSLSocket socket) throws IOException {
+          super.prepareSocket(socket);
+          SSLParameters params = socket.getSSLParameters();
+          params.setEndpointIdentificationAlgorithm(null);
+          socket.setSSLParameters(params);
+        }
+      };
+      builder.socketFactory(socketFactory);
+      log.info("SSL socket factory configured from {} bundle", AWS_CEPH_BUNDLE);
+    } catch (NoSuchSslBundleException e) {
+      log.info("SSL bundle '{}' not found. Proceeding without SSL socket factory. Caused by: {}",
+          AWS_CEPH_BUNDLE, e.getMessage());
     }
-
-    var sslContext = sslBundle.createSslContext();
-    var socketFactory = new SSLConnectionSocketFactory(
-        sslContext,
-        NoopHostnameVerifier.INSTANCE
-    );
-    builder.socketFactory(socketFactory);
-    log.info("SSL socket factory configured from {} bundle", AWS_CEPH_BUNDLE);
   }
 }
 

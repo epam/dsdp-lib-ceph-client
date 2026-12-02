@@ -21,28 +21,37 @@ import com.epam.digital.data.platform.integration.ceph.exception.Misconfiguratio
 import com.epam.digital.data.platform.integration.ceph.model.CephObject;
 import com.epam.digital.data.platform.integration.ceph.model.CephObjectMetadata;
 import com.epam.digital.data.platform.integration.ceph.service.CephService;
-import lombok.RequiredArgsConstructor;
+import com.epam.digital.data.platform.integration.ceph.wrapper.Sha256DigestCalculatingInputStream;
 import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
+import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -51,18 +60,30 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @Slf4j
-@RequiredArgsConstructor
 public class CephServiceS3Impl implements CephService {
 
   private static final int CHUNK_SIZE = 100;
+  private static final String CHECKSUM_METADATA_KEY = "checksum";
+  private static final HexFormat HEX_FORMAT = HexFormat.of();
   private final S3Client cephS3Client;
+  private final boolean calculateChecksum;
+
+  /**
+   * Creates a client with configurable local checksum calculation.
+   * @param cephS3Client underlying S3 client
+   * @param calculateChecksum whether to calculate a local SHA-256 fallback during uploads
+   */
+  public CephServiceS3Impl(S3Client cephS3Client, boolean calculateChecksum) {
+    this.cephS3Client = cephS3Client;
+    this.calculateChecksum = calculateChecksum;
+  }
 
   @Override
   public Optional<CephObject> get(String cephBucketName, String key) {
     log.info("Getting file with key {} from ceph bucket {}", key, cephBucketName);
     assertBucketExists(cephBucketName);
     var doesContentExist = execute(() -> objectExists(cephBucketName, key));
-    if (!doesContentExist) {
+    if (Boolean.FALSE.equals(doesContentExist)) {
       log.info("File {} wasn't found in ceph bucket {}", key, cephBucketName);
       return Optional.empty();
     }
@@ -76,7 +97,7 @@ public class CephServiceS3Impl implements CephService {
     log.info("Getting content with key {} from ceph bucket {}", key, cephBucketName);
     assertBucketExists(cephBucketName);
     var doesContentExist = execute(() -> objectExists(cephBucketName, key));
-    if (!doesContentExist) {
+    if (Boolean.FALSE.equals(doesContentExist)) {
       log.warn("Content {} wasn't found in ceph bucket {}", key, cephBucketName);
       return Optional.empty();
     }
@@ -99,31 +120,11 @@ public class CephServiceS3Impl implements CephService {
     log.info("Content {} was put to ceph bucket {}", key, cephBucketName);
   }
 
+  /** {@inheritDoc} */
   @Override
   public CephObjectMetadata put(String cephBucketName, String key, String contentType,
-                                Map<String, String> userMetadata, InputStream content) {
-    log.info("Putting file with key {} to ceph bucket {}", key, cephBucketName);
-    assertBucketExists(cephBucketName);
-    var result = execute(() -> {
-      try {
-        var contentBytes = content.readAllBytes();
-
-        var putRequest = PutObjectRequest.builder()
-            .bucket(cephBucketName)
-            .key(key)
-            .contentType(contentType)
-            .contentLength((long) contentBytes.length)
-            .metadata(userMetadata)
-            .build();
-
-        cephS3Client.putObject(putRequest, RequestBody.fromBytes(contentBytes));
-      } catch (IOException e) {
-        throw new CephCommunicationException("Failed to read input stream", e);
-      }
-      return getObjectMetadata(cephBucketName, key);
-    });
-    log.info("File {} was put to ceph bucket {}", key, cephBucketName);
-    return toCephObjectMetadata(result);
+                                Map<String, String> userMetadata, byte[] bytes) {
+    return put(cephBucketName, key, contentType, bytes.length, userMetadata, new ByteArrayInputStream(bytes));
   }
 
   @Override
@@ -137,13 +138,20 @@ public class CephServiceS3Impl implements CephService {
           .key(key)
           .contentType(contentType)
           .contentLength(contentLength)
+          .checksumAlgorithm(ChecksumAlgorithm.SHA256)
           .metadata(userMetadata)
           .build();
-      cephS3Client.putObject(putRequest, RequestBody.fromInputStream(content, contentLength));
-      return getObjectMetadata(cephBucketName, key);
+      if (!calculateChecksum) {
+        cephS3Client.putObject(putRequest, RequestBody.fromInputStream(content, contentLength));
+        return toCephObjectMetadata(getObjectMetadata(cephBucketName, key));
+      }
+      var digestStream = new Sha256DigestCalculatingInputStream(content);
+      cephS3Client.putObject(putRequest, RequestBody.fromInputStream(digestStream, contentLength));
+      return toCephObjectMetadata(getObjectMetadata(cephBucketName, key),
+          HEX_FORMAT.formatHex(digestStream.getDigest()));
     });
     log.info("File {} was put to ceph bucket {}", key, cephBucketName);
-    return toCephObjectMetadata(result);
+    return result;
   }
 
   @Override
@@ -157,7 +165,7 @@ public class CephServiceS3Impl implements CephService {
         var chunk = keyList.subList(i, Math.min(totalKeys, i + CHUNK_SIZE));
         var objectIdentifiers = chunk.stream()
             .map(key -> ObjectIdentifier.builder().key(key).build())
-            .collect(Collectors.toList());
+            .toList();
         var deleteRequest = DeleteObjectsRequest.builder()
             .bucket(cephBucketName)
             .delete(delete -> delete.objects(objectIdentifiers))
@@ -233,14 +241,13 @@ public class CephServiceS3Impl implements CephService {
     log.info("Getting file metadata for keys {} from ceph bucket {}", keys, cephBucketName);
     assertBucketExists(cephBucketName);
     var existingKeys = execute(
-        () -> keys.stream().filter(k -> objectExists(cephBucketName, k)).collect(
-            Collectors.toList()));
+        () -> keys.stream().filter(k -> objectExists(cephBucketName, k)).toList());
     if (existingKeys.isEmpty()) {
       log.info("Files {} wasn't found in ceph bucket {}", keys, cephBucketName);
       return Collections.emptyList();
     }
     var result = execute(() -> existingKeys.stream()
-        .map(k -> getObjectMetadata(cephBucketName, k)).collect(Collectors.toList()));
+        .map(k -> getObjectMetadata(cephBucketName, k)).toList());
 
     log.info("Files metadata {} was found in ceph bucket {}", existingKeys, cephBucketName);
     return toCephObjectMetadataList(result);
@@ -260,7 +267,7 @@ public class CephServiceS3Impl implements CephService {
           .map(S3Object::key).collect(Collectors.toSet());
     });
     var result = execute(() -> keys.stream()
-        .map(k -> getObjectMetadata(cephBucketName, k)).collect(Collectors.toList()));
+        .map(k -> getObjectMetadata(cephBucketName, k)).toList());
     log.info("Files metadata {} was found in ceph bucket {}", keys, cephBucketName);
     return toCephObjectMetadataList(result);
   }
@@ -290,12 +297,21 @@ public class CephServiceS3Impl implements CephService {
 
   private void assertBucketExists(String cephBucketName) {
     log.debug("Checking if bucket {} exists", cephBucketName);
-    var buckets = execute(cephS3Client::listBuckets);
-    buckets.buckets().stream()
-        .filter(bucket -> bucket.name().equals(cephBucketName))
-        .findFirst()
-        .orElseThrow(() -> new MisconfigurationException(
-            String.format("Bucket %s hasn't found", cephBucketName)));
+    try {
+      execute(() -> cephS3Client.headBucket(
+          HeadBucketRequest.builder().bucket(cephBucketName).build()));
+    } catch (CephCommunicationException e) {
+      var cause = e.getCause();
+      if (cause instanceof S3Exception s3e && s3e.statusCode() == 404) {
+        throw new MisconfigurationException(
+            String.format("Bucket %s hasn't found", cephBucketName));
+      }
+      if (cause instanceof S3Exception s3e && s3e.statusCode() == 403) {
+        throw new MisconfigurationException(
+            String.format("Bucket %s is not accessible", cephBucketName));
+      }
+      throw e;
+    }
   }
 
   private <T> T execute(Supplier<T> supplier) {
@@ -323,6 +339,7 @@ public class CephServiceS3Impl implements CephService {
       cephS3Client.headObject(request);
       return true;
     } catch (NoSuchKeyException e) {
+      log.debug("Object with key {} doesn't exist in bucket {}. {}", key, bucketName, e.getMessage());
       return false;
     }
   }
@@ -351,22 +368,41 @@ public class CephServiceS3Impl implements CephService {
     var request = HeadObjectRequest.builder()
         .bucket(bucketName)
         .key(key)
+        .checksumMode(ChecksumMode.ENABLED)
         .build();
     return cephS3Client.headObject(request);
   }
 
   private List<CephObjectMetadata> toCephObjectMetadataList(
       List<HeadObjectResponse> objectMetadataList) {
-    return objectMetadataList.stream().map(this::toCephObjectMetadata).collect(Collectors.toList());
+    return objectMetadataList.stream().map(this::toCephObjectMetadata).toList();
   }
 
   private CephObjectMetadata toCephObjectMetadata(HeadObjectResponse objectMetadata) {
+    return toCephObjectMetadata(objectMetadata, null);
+  }
+
+  private CephObjectMetadata toCephObjectMetadata(HeadObjectResponse objectMetadata, String calculatedChecksum) {
+    Map<String, String> userMetadata = objectMetadata.metadata();
+    String nativeChecksumBase64 = objectMetadata.checksumSHA256();
+    if (nativeChecksumBase64 != null && !nativeChecksumBase64.isEmpty()) {
+      userMetadata = new HashMap<>(userMetadata);
+      byte[] checksumBytes = Base64.getDecoder().decode(nativeChecksumBase64);
+      userMetadata.put(CHECKSUM_METADATA_KEY, HEX_FORMAT.formatHex(checksumBytes));
+    } else if (calculatedChecksum != null
+        && (userMetadata.get(CHECKSUM_METADATA_KEY) == null
+            || userMetadata.get(CHECKSUM_METADATA_KEY).isBlank())) {
+      userMetadata = new HashMap<>(userMetadata);
+      userMetadata.put(CHECKSUM_METADATA_KEY, calculatedChecksum);
+    }
+
     return CephObjectMetadata.builder()
         .contentType(objectMetadata.contentType())
-        .userMetadata(objectMetadata.metadata())
+        .userMetadata(userMetadata)
         .contentLength(objectMetadata.contentLength())
         .build();
   }
+
 
   private CephObject toCephObject(ResponseInputStream<GetObjectResponse> response) {
     var sdkResponse = response.response();

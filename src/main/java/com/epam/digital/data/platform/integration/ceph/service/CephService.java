@@ -34,20 +34,20 @@ public interface CephService {
    *
    * @param cephBucketName ceph bucket name
    * @param key            document id
-   * @return ceph content and metadata
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @return Ceph content and metadata
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   @NewSpan("getObject")
   Optional<CephObject> get(String cephBucketName, String key);
 
   /**
-   * Retrieve content as string by ceph bucket name and document id.
+   * Retrieve content as a string by ceph bucket name and document id.
    *
    * @param cephBucketName ceph bucket name
    * @param key            document id
    * @return the document string representation (optional)
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   @NewSpan
@@ -59,26 +59,28 @@ public interface CephService {
    * @param cephBucketName ceph bucket name
    * @param key            document id
    * @param content        the content to put itself
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   @NewSpan("putContentAsString")
   void put(String cephBucketName, String key, String content);
 
   /**
-   * Put file object to ceph storage.
+   * Puts an in-memory file using the length-aware streaming upload implementation.
    *
-   * @param key             object id.
-   * @param contentType     object content type.
-   * @param userMetadata    additional user metadata.
-   * @param fileInputStream file input stream.
-   * @return metadata of the saved object.
-   * @throws MisconfigurationException  if ceph bucket not exist
-   * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
+   * @param cephBucketName destination bucket
+   * @param key object key
+   * @param contentType object content type
+   * @param userMetadata additional user metadata
+   * @param bytes file content
+   * @return metadata of the saved object, including its checksum
+   * @throws MisconfigurationException if the bucket does not exist
+   * @throws CephCommunicationException if the upload fails
    */
   @NewSpan("putObject")
   CephObjectMetadata put(String cephBucketName, String key, String contentType,
-      Map<String, String> userMetadata, InputStream fileInputStream);
+      Map<String, String> userMetadata, byte[] bytes);
+
 
   /**
    * Put file object to ceph storage.
@@ -88,7 +90,7 @@ public interface CephService {
    * @param userMetadata    additional user metadata.
    * @param inputStream     input stream.
    * @return metadata of the saved object.
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   @NewSpan("putObject")
@@ -100,51 +102,51 @@ public interface CephService {
    * Delete objects by keys.
    *
    * @param keys objects keys.
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   @NewSpan
   void delete(String cephBucketName, Set<String> keys);
 
   /**
-   * Check keys existence.
+   * Check keys' existence.
    *
    * @param keys specified keys.
    * @return true if all keys exist in storage.
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   @NewSpan("checkKeysExistence")
   Boolean exist(String cephBucketName, Set<String> keys);
 
   /**
-   * Check if object exists in bucket
+   * Check if an object exists in the bucket
    *
    * @param cephBucketName ceph bucket name
    * @param key            document id
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   @NewSpan("checkKeyExistence")
   Boolean exist(String cephBucketName, String key);
 
   /**
-   * Get list of keys by prefix
+   * Get a list of keys by prefix
    *
    * @param prefix used to search keys beginning with the specified prefix
    * @return set of keys
-   * @throws MisconfigurationException  if ceph bucket not exist
-   * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph               .
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
+   * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph.
    */
   @NewSpan
   Set<String> getKeys(String cephBucketName, String prefix);
 
   /**
-   * Get list of all keys in ceph storage
+   * Get a list of all keys in ceph storage
    *
    * @param cephBucketName ceph bucket name
    * @return set of keys
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   Set<String> getKeys(String cephBucketName);
@@ -154,7 +156,7 @@ public interface CephService {
    *
    * @param keys object ids.
    * @return list of objects metadata.
-   * @throws MisconfigurationException  if ceph bucket not exist
+   * @throws MisconfigurationException  if ceph bucket doesn't exist
    * @throws CephCommunicationException if faced any 4xx or 5xx error from Ceph
    */
   @NewSpan("getObjectsMetadata")
@@ -171,7 +173,7 @@ public interface CephService {
 
 
   /**
-   * Set user metadata by key.
+   * Set user metadata by a key.
    *
    * @param key             object id.
    * @param userMetadata    new user metadata.
